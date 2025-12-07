@@ -1,0 +1,56 @@
+= AM1815 RTC LIbrary
+
+A embeded library for the AM1815 RTC cips from Artasie.
+These are very lovely low power (as low as 14nA) RTC's.
+
+It works only with I2C (hence not the AM0815 RTC).
+
+Its mostly ANSI C compliant I think and needs only to include `time.h`.
+
+== Using
+
+To start you need to defnie the two callbacks to read and write via I2C:
+
+  typedef byte (*i2c_read_cb_t)(struct am1805_t *rtc, enum Am1815_Reg reg, byte *val);
+  typedef byte (*i2c_write_cb_t)(struct am1805_t *rtc, enum Am1815_Reg reg, byte val);
+
+For example with ESP-IDF:
+
+  static byte am1805_i2c_read_cb(am1805_t *rtc, enum Am1815_Reg reg, byte *val)
+  {
+      byte reg_addr = reg; 
+      esp_err_t ret;
+      ret = i2c_master_transmit(rtc->dev_handle, &reg_addr, 1, 10);
+      if (ret) return ret;
+      vTaskDelay(pdMS_TO_TICKS(1));
+      ret = i2c_master_receive(rtc->dev_handle, val, 1, 10);
+      if (ret) return ret;
+      vTaskDelay(pdMS_TO_TICKS(1));
+      return ret;
+  }
+
+  static byte am1805_i2c_write_cb(am1805_t *rtc, enum Am1815_Reg reg, byte val)
+  {
+      esp_err_t ret;
+      byte buf[2] = {reg, val};
+      ret = i2c_master_transmit(rtc->dev_handle, buf, 2, 10);
+      if (ret) return ret;
+      vTaskDelay(pdMS_TO_TICKS(1));
+      return ret;
+  }
+
+Then you init it with:
+
+  i2c_master_bus_handle_t bus_handle;
+  i2c_master_dev_handle_t dev_handle;
+  /* setup dev handle as usual */
+  am1805_t rtc;
+  am1805_init(&rtc, dev_handle, am1805_i2c_read_cb, am1805_i2c_write_cb);
+
+And the do the IO you want.
+
+== TODO 
+
+Lots
+  
+
