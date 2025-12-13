@@ -1,10 +1,88 @@
 #include "am1815.h"
 
-/* Convert RTC BCD -> decimal (if your RTC uses BCD) */
+/* deal with use or not of time.h we need a strftime implamentation mostly as 
+ * the header has alrady dealth with the struct tm issues */
+#ifdef HAS_TIMESTR
+#ifdef USE_TIME_H
+#define STRFTIME strftime
+#else
+#define WRITE2(dst, val) \
+    do { \
+        (dst)[0] = '0' + ((val) / 10); \
+        (dst)[1] = '0' + ((val) % 10); \
+    } while(0)
+
+/* be careful if you wanna change the DIY strftime implamentation */
+static int STRFTIME(char *s, int max, const char *fmt, const am1815_tm *t) {
+    int i;
+    (void) max;
+    (void) fmt;
+    // write 4-digit year
+    s[0] = '0' + ((t->tm_year + 1900) / 1000);
+    s[1] = '0' + ((t->tm_year  / 100) % 10);
+    s[2] = '0' + ((t->tm_year  / 10) % 10);
+    s[3] = '0' + (t->tm_year  % 10);
+    s[4] = '-';
+    WRITE2(s+5, t->tm_mon + 1);  // month
+    s[7] = '-';
+    WRITE2(s+8, t->tm_mday);     // day
+    s[10] = ' ';
+    WRITE2(s+11, t->tm_hour);    // hour
+    s[13] = ':';
+    WRITE2(s+14, t->tm_min);     // minute
+    s[16] = ':';
+    WRITE2(s+17, t->tm_sec);     // second
+    s[19] = '\0';
+    return 19;
+}
+#endif
+#define DEFAULT_TIME_FORMAT "%Y-%m-%d %H:%M:%S"  
+#endif
+
+
+#define CALL_ERROR_CB(dev) if ((dev)->error_cb) (dev)->error_cb(dev)
+
+#define FIELD_REG(f)      (((f) >> FIELD_REG_SHIFT) & 0xFF)
+#define FIELD_LSB(f)      (((f) >> FIELD_LSB_SHIFT) & 0x07)
+#define FIELD_SIZE(f)     ((((f) >> FIELD_SIZE_SHIFT) & 0x07) + 1)
+#define FIELD_ACC(f)      (((f) >> FIELD_ACC_SHIFT) & 0x03)
+
+#define FIELD_MASK(f)     ((BIT(FIELD_SIZE(f)) - 1) << FIELD_LSB(f))
+#define FIELD_VAL_MASK(f) (BIT(FIELD_SIZE(f)) - 1)
+
+/* internal use only with statics */
+typedef enum Time_Or_Alarm {
+    IS_TIME = 0,
+    IS_ALARM = 1
+} time_or_alarm_t;
+
+#define ALARM_OFFSET (AM1815_REG_HUNDRETH_ALARM - AM1815_REG_HUNDRETH)
+
+/* Convert RTC BCD <-> decimal  */
 static byte bcd_to_dec(byte val);
 static byte dec_to_bcd(byte val);
-static void am1805_get_datetime_internal(am1805_t *rtc, struct tm *t, bool is_alarm);
-static void am1805_set_datetime_internal(am1805_t *rtc, const struct tm *t, bool is_alarm);
+static bool am1815_ok(am1815_t *rtc);
+
+/* Avoid having lots of similar functions for time & alarm */
+static void _am1805_get_datetime(am1815_t *rtc, am1815_tm *t, time_or_alarm_t toa);
+static void _am1805_set_datetime(am1815_t *rtc, const am1815_tm *t, time_or_alarm_t toa);
+
+/* just to avoid string.h for 1 fcn */
+#ifdef HAS_TIMESTR
+static char* am_strncpy(char *dst, const char *src, int size);
+
+static char* am_strncpy(char *dst, const char *src, int size) 
+{
+    int i;
+    if (size <= 0)
+        return dst;
+    for (i = 0; i < size - 1 && src[i] != '\0'; i++) {
+        dst[i] = src[i];
+    }
+    dst[i] = '\0';
+    return dst;
+}
+#endif
 
 /* Convert BCD to decimal */
 static byte bcd_to_dec(byte val)
@@ -18,301 +96,290 @@ static byte dec_to_bcd(byte val)
     return ((val / 10) << 4) | (val % 10);
 }
 
-static void am1805_get_datetime_internal(am1805_t *rtc, struct tm *t, bool is_alarm) {
-    int offset;
+static bool am1815_ok(am1815_t *rtc) {
+    return rtc->err == AM1815_ERROR_NO_ERROR;
+}
 
-    if (is_alarm)
-        offset = AM1815_REG_HUNDRETH_ALARM - AM1815_REG_HUNDRETH;
-    else 
-        offset = 0;
-
-    offset = 0;
-    t->tm_sec = bcd_to_dec(am1805_get_data(rtc, offset + AM1815_REG_SECOND, SECOND_MASK));
-    t->tm_min = bcd_to_dec(am1805_get_data(rtc, offset + AM1815_REG_MINUTE, MINUTE_MASK));
-    t->tm_hour = bcd_to_dec(am1805_get_data(rtc, offset + AM1815_REG_HOUR, HOUR_24_MASK));
-    t->tm_mday = am1805_get_data(rtc, offset + AM1815_REG_DATE, DAY_MASK);
-    t->tm_mon = am1805_get_data(rtc, offset + AM1815_REG_MONTH, MONTH_MASK) - 1;
-    t->tm_year = am1805_get_data(rtc, offset + AM1815_REG_YEAR, YEAR_MASK) + 100;
-    t->tm_wday = am1805_get_data(rtc, offset + AM1815_REG_DAY, DAY_MASK);
+static void _am1805_get_datetime(am1815_t *rtc, am1815_tm *t, time_or_alarm_t toa)
+{
+    int offset = (toa == IS_TIME) ? 0 : ALARM_OFFSET;
+    
+    t->tm_sec = bcd_to_dec(am1805_read_reg(rtc, offset + AM1815_REG_SECOND) & SECOND_MASK);
+    t->tm_min = bcd_to_dec(am1805_read_reg(rtc, offset + AM1815_REG_MINUTE) & MINUTE_MASK);
+    t->tm_hour = bcd_to_dec(am1805_read_reg(rtc, offset + AM1815_REG_HOUR) & HOUR_24_MASK);
+    t->tm_mday = am1805_read_reg(rtc, offset + AM1815_REG_DATE) & DAY_MASK;
+    t->tm_mon = (am1805_read_reg(rtc, offset + AM1815_REG_MONTH) & MONTH_MASK) - 1;
+    /* return current year, could be misleading tho when IS_ALARM */
+    t->tm_year = (am1805_read_reg(rtc, AM1815_REG_YEAR) & YEAR_MASK) + 100;
+    t->tm_wday = am1805_read_reg(rtc, offset + AM1815_REG_DAY) & DAY_MASK;
     t->tm_yday = 0; /* optional, can compute later with mktime() */
-    t->tm_isdst = 0;/* assume no daylight saving    */
+    t->tm_isdst = 0;/* assume no daylight saving */
 }
 
-static void am1805_set_datetime_internal(am1805_t *rtc, const struct tm *t, bool is_alarm)
+static void _am1805_set_datetime(am1815_t *rtc, const am1815_tm *t, time_or_alarm_t toa)
 {
-    int offset;
-    if (is_alarm)
-        offset = AM1815_REG_HUNDRETH_ALARM - AM1815_REG_HUNDRETH;
-    else 
-        offset = 0;
-
-    offset = 0;
-    am1805_write_reg(rtc, offset + AM1815_REG_YEAR, (t->tm_year % 100) & YEAR_MASK); /* last 2 digits */
-    am1805_write_reg(rtc, offset + AM1815_REG_MONTH, (t->tm_mon + 1) & MONTH_MASK);  /* 1-12 */
-    am1805_write_reg(rtc, offset + AM1815_REG_DATE, (t->tm_mday) & DATE_MASK);
-    am1805_write_reg(rtc, offset + AM1815_REG_HOUR, (t->tm_wday + 1) & DAY_MASK);   /* 1-7 ? */
-    am1805_write_reg(rtc, offset + AM1815_REG_HOUR, (t->tm_hour) & HOUR_24_MASK);
-    am1805_write_reg(rtc, offset + AM1815_REG_MINUTE, (t->tm_min) & MINUTE_MASK);
+    int offset = (toa == IS_TIME) ? 0 : ALARM_OFFSET;
+    
     am1805_write_reg(rtc, offset + AM1815_REG_SECOND, (t->tm_sec) & SECOND_MASK);
+    am1805_write_reg(rtc, offset + AM1815_REG_MINUTE, (t->tm_min) & MINUTE_MASK);
+    am1805_write_reg(rtc, offset + AM1815_REG_HOUR, (t->tm_hour) & HOUR_24_MASK);
+    am1805_write_reg(rtc, offset + AM1815_REG_DATE, (t->tm_mday) & DATE_MASK);
+    am1805_write_reg(rtc, offset + AM1815_REG_MONTH, (t->tm_mon + 1) & MONTH_MASK);  /* 1-12 */
+    am1805_write_reg(rtc, offset + AM1815_REG_DAY, (t->tm_wday) & DAY_MASK);  
+    if (toa == IS_TIME) {
+        am1805_write_reg(rtc, AM1815_REG_YEAR, (t->tm_year % 100) & YEAR_MASK); /* must be this year */
+    }
 }
 
+/* main api functions are:
+ *      am1805_init()           -> assings cllbacks & members
+ *      am1805_read_field()     -> am1805_read_reg(), masks/shifts
+ *      am1805_write_field()    -> am1805_read_reg(), masks/shifts, am1805_write_reg()
+ *      am1805_read_reg()       -> uses read callback
+ *      am1805_write_reg()      -> used write callback
+ *      am1805_get_timestr()    -> get time as a nice string
+ * Rest are just helpers. _am1805_Xet_datetime() is an internal helper that
+ * deals with "struct tm i.e. am1815_tm" vals and the multiple regs needed.
+ */
 
-/* INIT */
-void am1805_init(am1805_t *rtc, void *dev, i2c_read_cb_t r_cb, i2c_write_cb_t w_cb)
+void am1805_init(am1815_t *rtc, void *dev, am1815_read_cb_t r_cb, am1815_write_cb_t w_cb, am1815_error_cb_t e_cb)
 {
-    int i;
-    rtc->dev_handle = dev;
+    rtc->dev = dev;
     rtc->i2c_read_cb = r_cb;
     rtc->i2c_write_cb = w_cb;
+    rtc->error_cb = e_cb;
     rtc->err = AM1815_ERROR_NO_ERROR;
-    rtc->addr = AM1805_ADDR;
-    char* src = "%Y-%m-%d %H:%M:%S";
-    for (i = 0; i < sizeof(rtc->timestr_fmt) - 1 && src[i] != '\0'; i++) {
-        rtc->timestr_fmt[i] = src[i];
-    }
-    rtc->timestr_fmt[i] = '\0';  /* null-terminate */
+    rtc->addr = AM1815_ADDR_69X;
+#ifdef HAS_TIMESTR
+#ifdef USE_TIME_H
+    am_strncpy(rtc->timestr_fmt, DEFAULT_TIME_FORMAT, TIMESTR_FMT_SIZE);
+#endif
+#endif
+    /* you may now wish to clear the oscilator failure flag thats set on startup
+     * via a AM1815_FIELD_OSCSTAT_OF field write of 0 but rtc may already be 
+     * running when this fcn called so we dont do it here */
 }
 
-/* READ/WRITE REGISTERS */
-byte am1805_get_data(am1805_t *rtc, enum Am1815_Reg reg, byte mask) {
-    return (am1805_read_reg(rtc, reg) & mask);
-}
-
-byte am1805_read_reg(am1805_t *rtc, enum Am1815_Reg reg)
+byte am1805_read_field(am1815_t *rtc, am1815_field field) 
 {
-    byte val;
-    val = 0;
-    if (rtc->i2c_read_cb)
-        rtc->i2c_read_cb(rtc, reg, &val);
+    byte val = am1805_read_reg(rtc, FIELD_REG(field));
+    return (am1805_read_reg(rtc, FIELD_REG(field)) >> FIELD_LSB(field)) & FIELD_VAL_MASK(field);
+}
+
+void am1805_write_field(am1815_t *rtc, am1815_field field, byte val) 
+{
+    byte raw;
+
+    /* Reject writes to RO fields */
+    if (FIELD_ACC(field) == RO) {
+        rtc->err = AM1815_ERROR_WRITE_NOT_WRITEABLE;
+        return;
+    }
+
+    /* Validate input range */
+    if (val > FIELD_VAL_MASK(field)) {
+        rtc->err = AM1815_ERROR_WRITE_INVALID_VALUE;
+        return;
+    }
+
+    raw = am1805_read_reg(rtc, FIELD_REG(field));
+    raw &= ~FIELD_MASK(field);
+    raw |= (val << FIELD_LSB(field)) & FIELD_MASK(field);
+    am1805_write_reg(rtc, FIELD_REG(field), raw);
+}
+
+byte am1805_read_reg(am1815_t *rtc, am1815_reg reg)
+{
+    byte val = 0;
+    if (!rtc->i2c_read_cb) {
+        rtc->err |= AM1815_ERROR_NO_CALLBACK;
+        return 0;
+    }
+    if (rtc->i2c_read_cb(rtc, reg, &val)) {
+        rtc->err |= AM1815_ERROR_IO_ERROR;
+        CALL_ERROR_CB(rtc);
+    }
     return val;
 }
 
-void am1805_write_reg(am1805_t *rtc, enum Am1815_Reg reg, byte data)
+void am1805_write_reg(am1815_t *rtc, am1815_reg reg, byte data)
 {
-    if (rtc->i2c_write_cb)
-        rtc->i2c_write_cb(rtc, reg, data);
+    if (!rtc->i2c_write_cb) {
+        rtc->err = AM1815_ERROR_NO_CALLBACK;
+        return;
+    }
+    if (rtc->i2c_write_cb(rtc, reg, data)) {
+        rtc->err |= AM1815_ERROR_IO_ERROR;
+        CALL_ERROR_CB(rtc);
+    }
 }
+
+#ifdef HAS_TIMESTR
+char* am1805_get_timestr(am1815_t *rtc) {
+    am1815_tm t_now;
+    am1805_get_datetime(rtc, &t_now);
+#ifdef USE_TIME_H
+    STRFTIME(rtc->timestr, TIMESTR_SIZE, rtc->timestr_fmt, &t_now);
+#else
+    STRFTIME(rtc->timestr, 0, 0, &t_now);
+#endif
+    return rtc->timestr;
+}
+#endif
 
 /* DATETIME GET/SET */
-void am1805_get_datetime(am1805_t *rtc, struct tm *t)
+INLINE void am1805_get_datetime(am1815_t *rtc, am1815_tm *t)
 {
-    am1805_get_datetime_internal(rtc, t, 0);
+    _am1805_get_datetime(rtc, t, IS_TIME);
 }
 
-void am1805_get_alarm_datetime(am1805_t *rtc, struct tm *t)
+INLINE void am1805_get_alarm_datetime(am1815_t *rtc, am1815_tm *t)
 {
-    am1805_get_datetime_internal(rtc, t, 1);  
+    _am1805_get_datetime(rtc, t, IS_ALARM);  
 }
 
-void am1805_set_datetime(am1805_t *rtc, const struct tm *t)
+INLINE void am1805_set_datetime(am1815_t *rtc, const am1815_tm *t)
 {
-    am1805_set_datetime_internal(rtc, t, 0);
+    _am1805_set_datetime(rtc, t, IS_TIME);
 }
 
-void am1805_set_alarm_datetime(am1805_t *rtc, const struct tm *t)
+INLINE void am1805_set_alarm_datetime(am1815_t *rtc, const am1815_tm *t)
 {
-    am1805_set_datetime_internal(rtc, t, 1);
+    _am1805_set_datetime(rtc, t, IS_ALARM);
 }
 
-void am1805_alarm_enable(am1805_t *rtc, bool enable)
+INLINE void am1805_alarm_enable(am1815_t *rtc, bool enable)
 {
-    byte ctrl;
-    ctrl = am1805_read_reg(rtc, AM1815_REG_CONTROL1);
-    if(enable)
-        ctrl |= ALARM_ENABLE_BIT;
-    else
-        ctrl &= ~ALARM_ENABLE_BIT;
-    am1805_write_reg(rtc, AM1815_REG_CONTROL1, ctrl);
+    am1805_write_field(rtc, AM1815_FIELD_INTMASK_AIE, enable);
 }
 
-bool am1805_alarm_triggered(am1805_t *rtc)
+INLINE bool am1805_alarm_triggered(am1815_t *rtc)
 {
-    byte stat;
-    stat = am1805_read_reg(rtc, AM1815_REG_STATUS);
-    return (stat & ALARM_FLAG_BIT) != 0;
+    return am1805_read_field(rtc, AM1815_FIELD_STATUS_ALM);
 }
 
-void am1805_alarm_clear(am1805_t *rtc)
+INLINE void am1805_alarm_clear(am1815_t *rtc)
 {
-    byte stat;
-    stat = am1805_read_reg(rtc, AM1815_REG_STATUS);
-    stat &= ~ALARM_FLAG_BIT;
-    am1805_write_reg(rtc, AM1815_REG_STATUS, stat);
+    am1805_write_field(rtc, AM1815_FIELD_STATUS_ALM, 0);
 }
 
 /* TIMER */
-void am1805_set_timer(am1805_t *rtc, byte seconds)
+INLINE void am1805_set_timer(am1815_t *rtc, byte seconds)
 {
-    am1805_write_reg(rtc, AM1815_REG_TIMER, seconds & TIMER_MASK);
+    am1805_write_field(rtc, AM1815_FIELD_TIMER_COUNT, seconds);
 }
 
-void am1805_timer_start(am1805_t *rtc)
+INLINE void am1815_timer_start(am1815_t *rtc)
 {
-    byte ctrl;
-    ctrl = am1805_read_reg(rtc, AM1815_REG_CONTROL1);
-    ctrl |= TIMER_ENABLE_BIT;
-    am1805_write_reg(rtc, AM1815_REG_CONTROL1, ctrl);
+    am1805_write_field(rtc, AM1815_FIELD_TIMER_TE, 1);
 }
 
-void am1805_timer_stop(am1805_t *rtc)
+INLINE void am1815_timer_stop(am1815_t *rtc)
 {
-    byte ctrl;
-    ctrl = am1805_read_reg(rtc, AM1815_REG_CONTROL1);
-    ctrl &= ~TIMER_ENABLE_BIT;
-    am1805_write_reg(rtc, AM1815_REG_CONTROL1, ctrl);
+    am1805_write_field(rtc, AM1815_FIELD_TIMER_TE, 0);
 }
 
-bool am1805_timer_triggered(am1805_t *rtc)
+INLINE bool am1815_timer_triggered(am1815_t *rtc)
 {
-    byte stat;
-    stat = am1805_read_reg(rtc, AM1815_REG_STATUS);
-    return (stat & TIMER_FLAG_BIT) != 0;
+    return am1805_read_field(rtc, AM1815_FIELD_STATUS_TIM);
 }
 
-void am1805_timer_clear(am1805_t *rtc)
+INLINE void am1815_timer_clear(am1815_t *rtc)
 {
-    byte stat;
-    stat = am1805_read_reg(rtc, AM1815_REG_STATUS);
-    stat &= ~TIMER_FLAG_BIT;
-    am1805_write_reg(rtc, AM1815_REG_STATUS, stat);
+    am1805_write_field(rtc, AM1815_FIELD_STATUS_TIM, 0);
 }
 
 
 /* CHIP ID */
-byte am1805_get_id(am1805_t *rtc)
+INLINE byte am1805_get_id(am1815_t *rtc)
 {
-    return am1805_read_reg(rtc, AM1815_REG_ID0);
+    return am1805_read_field(rtc, AM1815_FIELD_ID0);
 }
 
 /* OSCILLATOR / SQUARE WAVE */
-void am1805_oscillator_enable(am1805_t *rtc, bool enable)
+INLINE void am1805_oscillator_enable(am1815_t *rtc, bool enable)
 {
-    byte ctrl;
-    ctrl = am1805_read_reg(rtc, AM1815_REG_CONTROL2);
-    if(enable)
-        ctrl |= OSC_ENABLE_BIT;
-    else
-        ctrl &= ~OSC_ENABLE_BIT;
-    am1805_write_reg(rtc, AM1815_REG_CONTROL2, ctrl);
+    am1805_write_field(rtc, AM1815_FIELD_OSCCTRL_OSEL, enable);
 }
 
-void am1805_square_wave_enable(am1805_t *rtc, bool enable, byte freq)
+INLINE void am1805_square_wave_enable(am1815_t *rtc, bool enable, byte freq)
 {
-    byte ctrl;
-    ctrl = am1805_read_reg(rtc, AM1815_REG_CONTROL2);
-    if(enable)
-    {
-        ctrl |= SQW_ENABLE_BIT;
-        ctrl &= ~SQW_FREQ_MASK;
-        ctrl |= (freq & SQW_FREQ_MASK);
-    }
-    else
-        ctrl &= ~SQW_ENABLE_BIT;
-
-    am1805_write_reg(rtc, AM1815_REG_CONTROL2, ctrl);
-}
-
-/* struct tm <-> time_t */
-time_t am1805_tm_to_time_t(const struct tm *t)
-{
-    return mktime((struct tm *)t);
-}
-
-void am1805_time_t_to_tm(time_t ts, struct tm *t)
-{
-    struct tm *tmp;
-    tmp = localtime(&ts);
-    if (tmp) {
-        *t = *tmp;
+    freq = (freq > 7) ? 7 : freq;
+    am1805_write_field(rtc, AM1815_FIELD_SQW_SQWE, enable);
+    if (enable) {
+        am1805_write_field(rtc, AM1815_FIELD_SQW_SQFS, freq);
     }
 }
 
-bool am1805_is_power_fail(am1805_t *rtc)
+INLINE bool am1805_is_power_fail(am1815_t *rtc)
 {
-    byte stat;
-    stat = am1805_read_reg(rtc, AM1815_REG_STATUS);
-    return (stat & POWER_FAIL_BIT) != 0; /* define POWER_FAIL_BIT in your header */
+    return am1805_read_field(rtc, AM1815_FIELD_STATUS_BL);   
+    /* Battery Low / power fail */
 }
 
-bool am1805_is_battery_low(am1805_t *rtc)
+INLINE bool am1805_is_battery_low(am1815_t *rtc)
 {
-    byte stat;
-    stat = am1805_read_reg(rtc, AM1815_REG_STATUS);
-    return (stat & BATTERY_LOW_BIT) != 0;  /* define BATTERY_LOW_BIT */
+    return am1805_read_field(rtc, AM1815_FIELD_ASTAT_BMIN);  
 }
 
-void am1805_watchdog_set(am1805_t *rtc, byte seconds)
+INLINE void am1805_watchdog_set(am1815_t *rtc, byte seconds)
 {
-    am1805_write_reg(rtc, AM1815_REG_WD_TIMER, seconds & WD_TIMER_MASK); /* define AM1815_REG_WD_TIMER */
+    am1805_write_reg(rtc, AM1815_REG_WD_TIMER, seconds);
 }
 
-void am1805_watchdog_start(am1805_t *rtc)
+INLINE void am1805_watchdog_start(am1815_t *rtc)
 {
-    byte ctrl;
-    ctrl = am1805_read_reg(rtc, AM1815_REG_CONTROL1);
-    ctrl |= WD_ENABLE_BIT;
-    am1805_write_reg(rtc, AM1815_REG_CONTROL1, ctrl);
+    am1805_write_field(rtc, AM1815_FIELD_WDT_WDS, 1);
 }
 
-void am1805_watchdog_stop(am1805_t *rtc)
+INLINE void am1805_watchdog_stop(am1815_t *rtc)
 {
-    byte ctrl;
-    ctrl = am1805_read_reg(rtc, AM1815_REG_CONTROL1);
-    ctrl &= ~WD_ENABLE_BIT;
-    am1805_write_reg(rtc, AM1815_REG_CONTROL1, ctrl);
+    am1805_write_field(rtc, AM1815_FIELD_WDT_WDS, 0);
 }
 
-void am1805_watchdog_clear(am1805_t *rtc)
+INLINE void am1805_watchdog_clear(am1815_t *rtc)
 {
-    byte stat;
-    stat = am1805_read_reg(rtc, AM1815_REG_STATUS);
-    stat &= ~WD_FLAG_BIT;
-    am1805_write_reg(rtc, AM1815_REG_STATUS, stat);
+    am1805_write_field(rtc, AM1815_FIELD_STATUS_WDT, 0);
 }
 
-bool am1805_watchdog_triggered(am1805_t *rtc)
+INLINE bool am1805_watchdog_triggered(am1815_t *rtc)
 {
-    byte stat;
-    stat = am1805_read_reg(rtc, AM1815_REG_STATUS);
-    return (stat & WD_FLAG_BIT) != 0;
+    return am1805_read_field(rtc, AM1815_FIELD_STATUS_WDT);
 }
 
-void am1805_trim_oscillator(am1805_t *rtc, sbyte trim)
+INLINE void am1815_trim_oscillator(am1815_t *rtc, sbyte trim)
 {
     /* trim in two's complement, usually ±31 */
-    am1805_write_reg(rtc, AM1815_REG_TRIM, trim & TRIM_MASK);
+    am1805_write_reg(rtc, AM1815_REG_CAL_XT, trim & TRIM_MASK);
 }
 
-void am1805_alarm_mask(am1805_t *rtc, bool sec, bool min, bool hour, bool day)
+INLINE byte am1805_get_hundredths(am1815_t *rtc)
 {
-    byte mask;
-    mask = 0;
-    if(sec)  mask |= ALARM_MASK_SEC;
-    if(min)  mask |= ALARM_MASK_MIN;
-    if(hour) mask |= ALARM_MASK_HOUR;
-    if(day)  mask |= ALARM_MASK_DAY;
+    byte raw, tens, ones;
     
-    am1805_write_reg(rtc, AM1815_REG_ALARM_MASK, mask);
+    raw = am1805_read_reg(rtc, AM1815_REG_HUNDRETH); 
+    tens = (raw >> FIELD_LSB(AM1815_FIELD_HUNDREDTHS_TENS))
+            & FIELD_VAL_MASK(AM1815_FIELD_HUNDREDTHS_TENS);
+    ones = (raw >> FIELD_LSB(AM1815_FIELD_HUNDREDTHS_ONES))
+            & FIELD_VAL_MASK(AM1815_FIELD_HUNDREDTHS_ONES);
+
+    return tens * 10 + ones;
 }
 
-byte am1805_get_hundredths(am1805_t *rtc)
+INLINE void am1805_set_hundredths(am1815_t *rtc, byte val)
 {
-    return am1805_read_reg(rtc, AM1815_REG_HUNDRETH) & HUNDRETH_MASK;
+    byte raw;
+
+    val = (val > 99) ? 99 : val;
+
+    raw = ((val / 10) << FIELD_LSB(AM1815_FIELD_HUNDREDTHS_TENS)) |
+          ((val % 10) << FIELD_LSB(AM1815_FIELD_HUNDREDTHS_ONES));
+
+    am1805_write_reg(rtc, AM1815_REG_HUNDRETH, raw);
 }
 
-void am1805_set_hundredths(am1805_t *rtc, byte val)
+INLINE sbyte am1805_read_trim(am1815_t *rtc)
 {
-    am1805_write_reg(rtc, AM1815_REG_HUNDRETH, val & HUNDRETH_MASK);
+    return (sbyte)(am1805_read_reg(rtc, AM1815_REG_CAL_XT) & TRIM_MASK);
 }
 
-sbyte am1805_read_trim(am1805_t *rtc)
-{
-    return (sbyte)(am1805_read_reg(rtc, AM1815_REG_TRIM) & TRIM_MASK);
-}
-
-char* am1805_get_timestr(am1805_t *rtc) {
-    struct tm t_now;
-    am1805_get_datetime(rtc, &t_now);
-    strftime(rtc->timestr, sizeof(rtc->timestr), rtc->timestr_fmt, &t_now);
-    return rtc->timestr;
-}
