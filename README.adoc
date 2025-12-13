@@ -12,8 +12,8 @@ You can enable `time.h` as an include dependancy for more timestr features.
 
 To start you need to defnie the two callbacks to read and write via I2C and an optional error callback:
 
-  typedef bool (*i2c_read_cb_t)(struct am1805_t *rtc, const am1815_reg reg, byte *val);
-  typedef bool (*i2c_write_cb_t)(struct am1805_t *rtc, const am1815_reg reg, byte val);
+  typedef bool (*am1815_read_cb_t)(struct am1805_t *rtc, const am1815_reg reg, byte *val);
+  typedef bool (*am1815_write_cb_t)(struct am1805_t *rtc, const am1815_reg reg, byte val);
   typedef void (*am1815_error_cb_t)(struct am1815_t *rtc);
 
 For example with ESP-IDF:
