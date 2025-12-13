@@ -5,38 +5,57 @@ These are very lovely low power (as low as 14nA) RTC's.
 
 It works only with I2C (hence not the AM0815 RTC).
 
-Its mostly ANSI C compliant I think and needs only to include `time.h`.
+Its mostly ANSI C compliant I think and has no `include` dependancies.
+You can enable `time.h` as an include dependancy for more timestr features.
 
 == Using
 
-To start you need to defnie the two callbacks to read and write via I2C:
+To start you need to defnie the two callbacks to read and write via I2C and an optional error callback:
 
-  typedef byte (*i2c_read_cb_t)(struct am1805_t *rtc, enum Am1815_Reg reg, byte *val);
-  typedef byte (*i2c_write_cb_t)(struct am1805_t *rtc, enum Am1815_Reg reg, byte val);
+  typedef bool (*i2c_read_cb_t)(struct am1805_t *rtc, const am1815_reg reg, byte *val);
+  typedef bool (*i2c_write_cb_t)(struct am1805_t *rtc, const am1815_reg reg, byte val);
+  typedef void (*am1815_error_cb_t)(struct am1815_t *rtc);
 
 For example with ESP-IDF:
 
-  static byte am1805_i2c_read_cb(am1805_t *rtc, enum Am1815_Reg reg, byte *val)
+  static bool am1805_read(am1815_t *rtc, const am1815_reg reg, byte *val)
   {
-      byte reg_addr = reg; 
-      esp_err_t ret;
-      ret = i2c_master_transmit(rtc->dev_handle, &reg_addr, 1, 10);
-      if (ret) return ret;
+      esp_err_t err;
+      if (!rtc || !rtc->dev || !val)
+          return AM1815_ERROR_IO_ERROR;
+  
+      /* Write register address then read 1 byte */
+      err = i2c_master_transmit_receive(rtc->dev, (const uint8_t*)&reg, 1, val, 1, 10);
+      if (err) {
+          ESP_LOGE(TAG, "i2c_master_receive in read_cb failed: %d", err);
+          return AM1815_ERROR_IO_ERROR;
+      }
       vTaskDelay(pdMS_TO_TICKS(1));
-      ret = i2c_master_receive(rtc->dev_handle, val, 1, 10);
-      if (ret) return ret;
-      vTaskDelay(pdMS_TO_TICKS(1));
-      return ret;
+      return AM1815_ERROR_NO_ERROR;
   }
 
-  static byte am1805_i2c_write_cb(am1805_t *rtc, enum Am1815_Reg reg, byte val)
+  static bool am1805_write(am1815_t *rtc, const am1815_reg reg, byte val)
   {
-      esp_err_t ret;
-      byte buf[2] = {reg, val};
-      ret = i2c_master_transmit(rtc->dev_handle, buf, 2, 10);
-      if (ret) return ret;
+      esp_err_t err;
+      const byte buf[2] = {reg, val};
+      if (!rtc || !rtc->dev)
+          return AM1815_ERROR_IO_ERROR;
+      err = i2c_master_transmit(rtc->dev, buf, 2, 10);
+      if (err) {
+          ESP_LOGE(TAG, "i2c_master_transmit in write_cb failed: %d", err);
+          return AM1815_ERROR_IO_ERROR;
+      }
       vTaskDelay(pdMS_TO_TICKS(1));
-      return ret;
+      return AM1815_ERROR_NO_ERROR;
+  }
+
+  static void am1805_error(am1815_t *rtc)
+  {
+      if (rtc->err & AM1815_ERROR_IO_ERROR) {
+          hard_fault_handler();
+      } else {
+          rtc->err = 0;
+      }
   }
 
 Then you init it with:
@@ -45,9 +64,16 @@ Then you init it with:
   i2c_master_dev_handle_t dev_handle;
   /* setup dev handle as usual */
   am1805_t rtc;
-  am1805_init(&rtc, dev_handle, am1805_i2c_read_cb, am1805_i2c_write_cb);
+  am1805_init(&rtc, dev_handle,  am1805_read, am1805_write, am1805_error);
 
-And the do the IO you want.
+And the do the IO you want. Primarily using:
+
+  byte am1805_read_reg(am1815_t *rtc, am1815_reg reg);
+  void am1805_write_reg(am1815_t *rtc, am1815_reg reg, byte data);
+  byte am1805_read_field(am1815_t *rtc, am1815_field field);
+  void am1805_write_field(am1815_t *rtc, am1815_field field, byte data);
+
+Use of the `am1815_field` type is generally the easiest.
 
 == TODO 
 
